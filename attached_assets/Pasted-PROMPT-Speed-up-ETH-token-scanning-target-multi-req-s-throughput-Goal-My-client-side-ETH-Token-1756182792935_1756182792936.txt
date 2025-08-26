@@ -1,0 +1,230 @@
+PROMPT — Speed up ETH token scanning (target multi-req/s throughput)
+
+Goal: My client-side ETH Token Scanner is too slow (~0.5–0.7 req/s). Keep all logic client-side and compliant with Alchemy. Optimize only for speed:
+
+Batch JSON-RPC requests (balances & metadata) in a single HTTP POST.
+
+Raise and adapt concurrency aggressively.
+
+Cache token metadata and dedupe calls.
+
+Debounce React updates to avoid render thrash.
+
+(Optional, no extra UI): If the RPC/API key field contains multiple endpoints separated by newline/comma/space, round-robin them automatically.
+
+Implement these changes
+1) Constants (tuneables)
+
+Create src/lib/speed.ts:
+
+export const SCAN = {
+  CONCURRENCY_START: 24,      // initial concurrent tasks
+  CONCURRENCY_MAX: 60,        // upper bound we can auto-raise to
+  BATCH_SIZE_BAL: 25,         // addresses per JSON-RPC POST for balances
+  META_BATCH_SIZE: 100,       // contracts per POST for metadata
+  BACKOFFS_MS: [200, 400, 800, 1600, 3000, 5000],
+  RAISE_INTERVAL_MS: 10000,   // if no throttle for this long, +1 concurrency
+  RAISE_STEP: 1,
+  LOWER_STEP: 3,              // on 429/503/504, -3 concurrency (min 1)
+  UI_FLUSH_MS: 200,           // debounce UI state updates
+};
+
+2) JSON-RPC batching helpers
+
+src/lib/rpc.ts:
+
+export type RpcCall = { jsonrpc:'2.0'; id:number; method:string; params:any[] };
+
+export async function rpcBatch(url: string, calls: RpcCall[], signal?: AbortSignal) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {'content-type':'application/json'},
+    body: JSON.stringify(calls),
+    signal,
+  });
+  const json = await res.json();
+  return Array.isArray(json) ? json : [json];
+}
+
+3) Adaptive concurrency pool
+
+src/lib/pool.ts:
+
+import { SCAN } from './speed';
+
+export function createAdaptivePool(start = SCAN.CONCURRENCY_START, max = SCAN.CONCURRENCY_MAX) {
+  let limit = start, inflight = 0, okSince = Date.now();
+  const q: Array<() => void> = [];
+
+  function schedule<T>(fn: () => Promise<T>): Promise<T> {
+    return new Promise(async (resolve, reject) => {
+      const start = () => (async () => {
+        inflight++;
+        try { resolve(await fn()); }
+        catch (e) { reject(e); }
+        finally {
+          inflight--;
+          const n = q.shift(); if (n) n();
+        }
+      })();
+      if (inflight >= limit) q.push(start); else start();
+    });
+  }
+
+  function throttleDown() {
+    limit = Math.max(1, limit - SCAN.LOWER_STEP);
+    okSince = Date.now(); // reset growth window
+  }
+
+  function maybeRaise() {
+    if (Date.now() - okSince > SCAN.RAISE_INTERVAL_MS)
+      limit = Math.min(max, limit + SCAN.RAISE_STEP), okSince = Date.now();
+  }
+
+  return { schedule, throttleDown, maybeRaise, getLimit: () => limit };
+}
+
+4) Retry with exponential backoff + throttle feedback
+
+src/lib/retry.ts
+
+import { SCAN } from './speed';
+
+export async function withRetry<T>(fn: () => Promise<T>, onThrottle: () => void) {
+  for (let i = 0; i <= SCAN.BACKOFFS_MS.length; i++) {
+    try { return await fn(); }
+    catch (e: any) {
+      const code = e?.status || e?.code;
+      if (code === 429 || code === 503 || code === 504) {
+        onThrottle();
+        const d = SCAN.BACKOFFS_MS[Math.min(i, SCAN.BACKOFFS_MS.length - 1)];
+        await new Promise(r => setTimeout(r, d));
+        continue;
+      }
+      throw e;
+    }
+  }
+  return await fn();
+}
+
+5) High-throughput balance scan (batched + paginated)
+
+src/lib/scanBalances.ts:
+
+import { rpcBatch, RpcCall } from './rpc';
+import { withRetry } from './retry';
+import { createAdaptivePool } from './pool';
+import { SCAN } from './speed';
+
+export type AddressPage = { addr: string; pageKey?: string; done?: boolean; chunks: any[] };
+
+export function parseRpcUrls(input: string): string[] {
+  return input.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+}
+
+export async function scanManyAddresses(rpcInput: string, addresses: string[], signal?: AbortSignal, onStats?: (s:any)=>void) {
+  const rpcUrls = parseRpcUrls(rpcInput);
+  if (!rpcUrls.length) throw new Error('RPC URL / API key is required');
+  let nextRpc = 0; const pick = () => rpcUrls[(nextRpc++) % rpcUrls.length];
+
+  const pool = createAdaptivePool();
+  const pending: AddressPage[] = addresses.map(a => ({ addr: a, chunks: [] }));
+  let reqCounter = 0, retried = 0;
+
+  const runBatch = async (addrs: string[], pageKey?: string) => {
+    const calls: RpcCall[] = addrs.map((addr, i) => ({
+      jsonrpc: '2.0', id: i + 1, method: 'alchemy_getTokenBalances',
+      params: pageKey ? [addr, 'erc20', { pageKey }] : [addr, 'erc20'],
+    }));
+    const url = pick();
+
+    const res = await withRetry(
+      () => rpcBatch(url, calls, signal).then(r => { reqCounter++; return r; }),
+      () => { retried++; pool.throttleDown(); }
+    );
+    pool.maybeRaise();
+
+    // merge results back
+    addrs.forEach((addr, i) => {
+      const r = res[i]?.result ?? {};
+      const entry = pending.find(p => p.addr === addr)!;
+      if (Array.isArray(r.tokenBalances)) entry.chunks.push(...r.tokenBalances);
+      entry.pageKey = r.pageKey;
+      entry.done = !r.pageKey;
+    });
+
+    onStats?.({ reqCounter, retried, concurrency: pool.getLimit() });
+  };
+
+  // First page loop (batched)
+  for (let i = 0; i < pending.length; i += SCAN.BATCH_SIZE_BAL) {
+    const slice = pending.slice(i, i + SCAN.BATCH_SIZE_BAL).map(p => p.addr);
+    await pool.schedule(() => runBatch(slice));
+  }
+
+  // Keep fetching next pages until all done — still in batches
+  while (pending.some(p => !p.done && p.pageKey)) {
+    const todo = pending.filter(p => p.pageKey);
+    for (let i = 0; i < todo.length; i += SCAN.BATCH_SIZE_BAL) {
+      const batch = todo.slice(i, i + SCAN.BATCH_SIZE_BAL);
+      await pool.schedule(() => runBatch(batch.map(b => b.addr), batch[0].pageKey));
+    }
+  }
+
+  return { pending, reqCounter, retried };
+}
+
+6) Batched metadata with cache
+
+src/lib/meta.ts:
+
+import { rpcBatch, RpcCall } from './rpc';
+import { withRetry } from './retry';
+import { SCAN } from './speed';
+
+export const metaCache = new Map<string, {decimals:number; symbol?:string; name?:string}>();
+
+export async function fetchMetadataBatched(rpcUrl: string, contracts: string[], signal?: AbortSignal) {
+  const unknown = contracts.filter(c => !metaCache.has(c));
+  for (let i = 0; i < unknown.length; i += SCAN.META_BATCH_SIZE) {
+    const chunk = unknown.slice(i, i + SCAN.META_BATCH_SIZE);
+    const calls: RpcCall[] = chunk.map((c, idx) => ({
+      jsonrpc: '2.0', id: idx + 1, method: 'alchemy_getTokenMetadata', params: [c]
+    }));
+    const res = await withRetry(() => rpcBatch(rpcUrl, calls, signal), () => {});
+    chunk.forEach((c, idx) => {
+      const m = res[idx]?.result ?? {};
+      metaCache.set(c, { decimals: Number(m.decimals ?? 18), symbol: m.symbol, name: m.name });
+    });
+  }
+}
+
+7) Debounce UI updates & show real throughput
+
+In the scanner hook, buffer incremental results and flush to React state every SCAN.UI_FLUSH_MS using requestAnimationFrame/setTimeout.
+
+Display “addresses scanned per minute”, HTTP requests/sec, current concurrency, and retry count so we can verify gains.
+
+8) Wire it in (useScanner.ts)
+
+Prepare address list; call scanManyAddresses(rpcUrlInput, addresses, abort.signal, onStats); merge pending[i].chunks into per-address token arrays.
+
+Build the union of contracts, then call fetchMetadataBatched(rpcPrimaryUrl, unionContracts).
+
+Use cached metadata for formatting decimals/symbols.
+
+9) Round-robin multiple RPC endpoints (no new UI)
+
+If the RPC/API key input contains multiple endpoints separated by newline/comma/space, scanManyAddresses should automatically round-robin them (already implemented above).
+
+This lets power users supply several keys they own to increase headroom, without adding any buttons.
+
+10) Acceptance tests (speed)
+
+With batching and concurrency in place, the progress panel should show a much higher effective throughput (multiple req/s and many addresses/min), limited by provider plan and network.
+
+No UI freezes (thanks to debounced state updates).
+
+No 429 storms: concurrency drops on throttle, rises again after quiet period.
+
+Please implement exactly the modules and wiring above, keep everything client-side, and update the progress panel to show Requests/sec, Concurrency, Retries, and ETA.

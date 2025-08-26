@@ -1,0 +1,129 @@
+Đúng rồi — bạn hoàn toàn có thể mở rộng hệ thống hiện tại để **chỉ trả về các token có giá** (valuation), dựa trên **contract address** mà bước scan đã phát hiện. Cách làm là: sau khi lấy balances bằng Alchemy Token API, bạn gọi **Alchemy Prices API (REST)** theo lô cho các contract đó, ghép `price` vào từng token rồi **lọc những token có giá hợp lệ (> 0 hoặc có quote)**.
+
+Dưới đây là **prompt tiếng Anh** gọn, dán thẳng cho Replit Agent để code tính năng này vào app của bạn:
+
+---
+
+# PROMPT — Add Prices integration & return only tokens that have a price
+
+## What to add
+
+* After scanning ERC-20 balances with `alchemy_getTokenBalances`, fetch **current prices** for the detected token contracts using **Alchemy Prices API** (`/prices/v1/:apiKey/tokens/by-address`).
+* Join prices back to each wallet’s token list and **filter results to only tokens that have a price** (price present and > 0). Tokens without a quote should be hidden by default (still accessible via a toggle if needed).
+* Keep everything **client-side**; reuse the same Alchemy API key.
+
+## Implementation details
+
+### 1) Collect unique contracts
+
+After the balance scan completes (and after applying “exception contracts” filter), build a unique, checksummed set:
+
+```ts
+import { getAddress } from "ethers/lib/utils";
+
+const allContracts = Array.from(new Set(
+  scanResults.flatMap(r => (r.tokens ?? []).map(t => {
+    try { return getAddress(t.contract); } catch { return null; }
+  })).filter(Boolean) as string[]
+));
+```
+
+### 2) Fetch prices in batches of 25 (REST)
+
+Create a helper that calls Alchemy **Prices API**:
+
+```ts
+async function fetchPricesByAddress(apiKey: string, contracts: string[], abortSignal?: AbortSignal): Promise<Map<string, number>> {
+  const endpoint = (key: string) => `https://api.g.alchemy.com/prices/v1/${key}/tokens/by-address`;
+  const chunk = (arr: string[], n = 25) => Array.from({length: Math.ceil(arr.length/n)}, (_,i) => arr.slice(i*n, (i+1)*n));
+
+  const out = new Map<string, number>();
+  for (const group of chunk(contracts, 25)) {
+    const body = {
+      addresses: group.map(addr => ({ network: "eth-mainnet", address: addr })),
+      currency: "usd"
+    };
+    const res = await fetch(endpoint(apiKey), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: abortSignal
+    }).then(r => r.json());
+
+    for (const item of (res?.data ?? [])) {
+      // item.address is the contract; item.prices is an array
+      const usd = Array.isArray(item.prices)
+        ? item.prices.find((p:any) => String(p.currency).toLowerCase() === "usd")
+        : null;
+      if (usd && typeof usd.value === "number") {
+        out.set(item.address, usd.value);
+      }
+    }
+  }
+  return out;
+}
+```
+
+> Note: Keep batches at **25 addresses/request** per Alchemy docs.
+
+### 3) Attach price & computed value to each token
+
+Assuming each token has `raw` balance and `decimals`:
+
+```ts
+import { BigNumber } from "ethers";
+import { formatUnits } from "ethers/lib/utils";
+
+function attachPrices(results: WalletScanResult[], priceMap: Map<string, number>) {
+  for (const r of results) {
+    r.tokens = (r.tokens ?? []).map(tok => {
+      const price = priceMap.get(tok.contract) ?? null;
+      let human = "0";
+      try { human = formatUnits(BigNumber.from(tok.raw), tok.decimals); } catch {}
+      const amount = Number(human); // for display only
+      const valueUsd = (price && amount) ? price * amount : null;
+      return { ...tok, priceUsd: price, amount, valueUsd };
+    })
+    // Keep ONLY tokens that have a price
+    .filter(t => typeof t.priceUsd === "number" && t.priceUsd > 0);
+  }
+  return results;
+}
+```
+
+### 4) Update table/CSV
+
+* Add columns **Price (USD)** and **Value (USD)** to the dynamic table.
+* **Default**: show only tokens with price (since we filtered above).
+* CSV export should include `priceUsd` and `valueUsd`.
+
+### 5) Wire into the scan pipeline
+
+After your existing scan finishes:
+
+```ts
+const contracts = allContracts; // from step 1
+const priceMap = await fetchPricesByAddress(alchemyApiKey, contracts, abortController.signal);
+const priced = attachPrices(scanResults, priceMap);
+setScanResults(priced); // or the state your table consumes
+```
+
+### 6) Diagnostics
+
+* Show a small badge “Prices attached for X/Y contracts”.
+* If some contracts have **no quote**, show a muted count (these are hidden by default).
+
+## Acceptance
+
+* When I click **Check**, the final table shows **only tokens that have a price** (price > 0), with **Price USD** and **Value USD** columns.
+* Tokens without a price are omitted from the table and CSV.
+* Behaviour remains client-side; no private keys leave the browser.
+
+---
+
+Gợi ý thêm:
+
+* Giá có thể không có sẵn cho token rất mới/illiquid → coi đó là “no quote”, không phải “giá = 0”.
+* Bạn có thể thêm một toggle “Show tokens without price (N/A)” nếu muốn xem đầy đủ, nhưng theo yêu cầu hiện tại thì **mặc định lọc đi**.
+
+Nếu bạn muốn mình viết luôn đoạn chỉnh sửa vào đúng file/tên hàm bạn đang dùng (ví dụ `useScanner.ts` / `BalanceTable.tsx`), cứ gửi cấu trúc thư mục và tên state/hook, mình sẽ đưa prompt khớp chính xác.

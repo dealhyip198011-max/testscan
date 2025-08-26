@@ -1,0 +1,202 @@
+PROMPT: Add “Remove Token Column” + “Exception Contract Addresses (pre-filter)”
+Context
+
+The app already scans ERC-20 balances and renders a dynamic table. I need two additions:
+
+Ability to remove (hide) any token column directly from that column’s header (runtime hide).
+
+A pre-scan Exception list of contract addresses. If a token’s contract is in this list, do not create the column (completely excluded from results/UI/CSV).
+
+All logic must remain client-side. Do not send private keys anywhere.
+
+UI / UX Requirements
+1) Exception list input (Config Panel)
+
+Add a textarea labeled “Exception Token Contracts (one per line)”.
+
+Accept separators: newline, comma, semicolon, space.
+
+Normalize to EIP-55 checksum using ethers.utils.getAddress.
+
+Persist to localStorage under key exceptionContracts.
+
+Show a small counter like “X contracts in exception list”.
+
+Provide Save, Load, Clear, and Copy buttons.
+
+Tooltip: “Tokens whose contracts are in this list will be excluded from the table and CSV.”
+
+2) Apply exceptions before building columns
+
+When merging all discovered tokens → build the union of contracts and filter out every contract found in the exception list.
+
+Effects:
+
+No column is created for those contracts.
+
+They are not included in Export CSV.
+
+No Select-by-token button for them.
+
+Above the table, show a badge: “Filtered by exceptions: N tokens hidden”. Clicking it opens a small dialog listing those hidden contracts (checksummed).
+
+3) Remove/Hide token column at runtime
+
+In every token column header, add a small Remove button (✖ / 🗑 icon).
+
+Clicking it hides that column (data remains in state).
+
+Persist the set of removed columns in localStorage under key removedTokenColumns.
+
+Add a “Columns” menu in the table toolbar with:
+
+Restore All Removed Columns
+
+A list of removed token columns with toggles to restore individually.
+
+Export CSV should exclude removed columns by default. Add a checkbox “Include removed columns” to export everything if desired.
+
+4) Keep compatibility
+
+“Select” in token header still works for visible columns.
+
+Exception-filtered tokens never create a column (so no Select).
+
+Removing a column only affects visibility/CSV; underlying balances remain in memory/state.
+
+Technical Requirements (TypeScript/React + TanStack Table)
+New state
+type ScannerPrefs = {
+  exceptionContracts: string[];  // checksummed contracts to exclude
+  removedTokenColumns: string[]; // checksummed contracts currently hidden
+};
+
+const EXC_KEY = 'exceptionContracts';
+const RMV_KEY = 'removedTokenColumns';
+
+Helpers
+import { getAddress } from 'ethers/lib/utils';
+
+function parseContractList(input: string): string[] {
+  const raw = input.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  const out: string[] = [];
+  for (const x of raw) {
+    try { out.push(getAddress(x)); } catch { /* skip invalid */ }
+  }
+  return Array.from(new Set(out)); // unique, checksummed
+}
+
+function isExcepted(contract: string, exceptions: Set<string>) {
+  try { return exceptions.has(getAddress(contract)); } catch { return false; }
+}
+
+function shorten(addr: string) {
+  return `${addr.slice(0,5)}...${addr.slice(-3)}`;
+}
+
+Load/persist preferences
+const [prefs, setPrefs] = useState<ScannerPrefs>(() => ({
+  exceptionContracts: JSON.parse(localStorage.getItem(EXC_KEY) || '[]'),
+  removedTokenColumns: JSON.parse(localStorage.getItem(RMV_KEY) || '[]'),
+}));
+
+function saveExceptionsFromText(text: string) {
+  const parsed = parseContractList(text);
+  localStorage.setItem(EXC_KEY, JSON.stringify(parsed));
+  setPrefs(p => ({ ...p, exceptionContracts: parsed }));
+}
+
+function clearExceptions() {
+  localStorage.removeItem(EXC_KEY);
+  setPrefs(p => ({ ...p, exceptionContracts: [] }));
+}
+
+Apply exceptions when building dynamic token columns
+// allTokenContracts = union of discovered ERC-20 contracts across all wallets
+const exceptionsSet = new Set(prefs.exceptionContracts);
+const candidateContracts = allTokenContracts.filter(c => !isExcepted(c, exceptionsSet));
+
+// Remove (runtime hidden) handling
+const hiddenSet = new Set(prefs.removedTokenColumns);
+
+// Define columns for TanStack Table
+const tokenColumns = candidateContracts.map(contract => ({
+  id: contract, // stable columnId
+  header: () => (
+    <div className="flex items-center gap-2">
+      <span>{tokenName(contract)} · ({shorten(contract)})</span>
+      <button onClick={() => copyToClipboard(contract)} title="Copy contract">📋</button>
+      <button onClick={() => selectRowsByToken(contract)} title="Select rows with balance > 0">Select</button>
+      <button onClick={() => removeColumn(contract)} title="Remove column">✖</button>
+    </div>
+  ),
+  cell: ({ row }) => renderBalance(row.original, contract),
+  enableHiding: true,
+}));
+
+// Column visibility map
+const columnVisibility = Object.fromEntries(
+  candidateContracts.map(c => [c, !hiddenSet.has(getAddress(c))])
+);
+
+Remove / Restore logic
+function removeColumn(contract: string) {
+  const chk = getAddress(contract);
+  setPrefs(p => {
+    const next = Array.from(new Set([...p.removedTokenColumns, chk]));
+    localStorage.setItem(RMV_KEY, JSON.stringify(next));
+    return { ...p, removedTokenColumns: next };
+  });
+}
+
+function restoreOne(contract: string) {
+  const chk = getAddress(contract);
+  setPrefs(p => {
+    const next = p.removedTokenColumns.filter(x => x !== chk);
+    localStorage.setItem(RMV_KEY, JSON.stringify(next));
+    return { ...p, removedTokenColumns: next };
+  });
+}
+
+function restoreAll() {
+  localStorage.removeItem(RMV_KEY);
+  setPrefs(p => ({ ...p, removedTokenColumns: [] }));
+}
+
+Export CSV respects filters
+
+By default, omit:
+
+contracts present in exceptionContracts
+
+contracts present in removedTokenColumns
+
+Provide a checkbox Include removed columns to override the second rule (never override exceptions).
+
+Diagnostics
+
+Show: exceptionsApplied: N, list of hidden contracts (via exceptions).
+
+On refresh, both exceptions and removed columns persist from localStorage.
+
+Acceptance Criteria
+
+Enter 3 contracts in Exception list, click Check → the 3 token columns do not appear in the table nor in CSV.
+
+Click ✖ Remove on any token header → the column disappears. Use Columns → Restore (single) or Restore All to show again.
+
+Refresh page → both Exceptions and Removed columns persist.
+
+Select button in visible token headers still selects all rows with balance > 0 for that token.
+
+CSV export excludes exceptioned and removed columns by default; enabling “Include removed columns” only adds back the removed ones (exceptions remain excluded).
+
+Notes
+
+Everything remains client-side; never log or transmit private keys.
+
+Always normalize contracts with getAddress before comparisons (case-insensitive safety).
+
+Keep the token header format: TokenName · (0xABC…123) with Copy, Select, and Remove buttons.
+
+Please implement these features now, wiring them into the existing React + TanStack Table codebase, and update the README to document Exceptions and Remove/Restore behavior.

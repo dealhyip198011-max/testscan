@@ -1,0 +1,81 @@
+PROMPT — Fix price attachment (string values & address normalization)
+
+Issue: Prices API returns non-zero values, but my app shows Prices 0/N.
+Root causes to fix: parse string values; checksum addresses on both write/read; avoid filtering on value instead of price; respect batch size 25; surface per-item errors.
+
+Changes
+
+Parse price whether string or number; ignore NaN
+
+// src/lib/prices.ts
+import { getAddress } from "ethers/lib/utils";
+
+export async function fetchPricesByAddress(apiKey: string, contracts: string[], signal?: AbortSignal) {
+  const url = (k:string)=>`https://api.g.alchemy.com/prices/v1/${k}/tokens/by-address`;
+  const chunks = (a:string[], n=25)=>Array.from({length:Math.ceil(a.length/n)},(_,i)=>a.slice(i*n,(i+1)*n));
+  const out = new Map<string, number>();  // key = checksummed contract
+
+  for (const group of chunks(contracts, 25)) {
+    const body = { addresses: group.map(a => ({ network:"eth-mainnet", address:getAddress(a) })), currency:"usd" };
+    const res = await fetch(url(apiKey), { method:"POST", headers:{ "content-type":"application/json" }, body:JSON.stringify(body), signal }).then(r=>r.json());
+
+    for (const item of (res?.data ?? [])) {
+      try {
+        const k = getAddress(item.address);               // normalize
+        const usd = Array.isArray(item.prices) ? item.prices.find((p:any)=>String(p.currency).toLowerCase()==="usd") : null;
+        const v = usd?.value !== undefined ? Number(usd.value) : NaN;  // handle string or number
+        if (Number.isFinite(v) && v > 0) out.set(k, v);
+      } catch {/* skip */}
+    }
+    // Optional: collect item.error into diagnostics
+  }
+  return out;
+}
+
+
+Always checksum when joining prices to balances; filter by price, not by value
+
+// when attaching prices
+import { BigNumber } from "ethers";
+import { formatUnits, getAddress } from "ethers/lib/utils";
+
+function attachPrices(results, priceMap: Map<string, number>) {
+  for (const r of results) {
+    const toks = Array.isArray(r.tokens) ? r.tokens : [];
+    r.tokens = toks.map(t => {
+      let key; try { key = getAddress(t.contract); } catch { return null; }
+      const price = priceMap.get(key) ?? null;
+
+      // amount for display; do NOT require amount>0 to keep priced dust
+      let amount = 0; try { amount = Number(formatUnits(BigNumber.from(t.raw), t.decimals)); } catch {}
+      const valueUsd = (price!=null && Number.isFinite(amount)) ? price * amount : null;
+
+      return { ...t, priceUsd: price, amount, valueUsd };
+    })
+    .filter(Boolean)
+    // keep ONLY tokens that have a valid price
+    .filter(t => typeof t.priceUsd === "number" && t.priceUsd > 0);
+  }
+  return results;
+}
+
+
+Diagnostics
+
+Show: Price requests, Contracts with quotes, Coverage X/Y.
+
+If item.error exists in any price response, list it in a collapsible panel.
+
+Batching & limits
+
+Keep 25 contracts/request for /tokens/by-address.
+
+Use "eth-mainnet" exactly.
+
+Acceptance
+
+Testing with a known token (e.g., USDT/USDC) shows With Price > 0%.
+
+Table & CSV include Price USD and Value USD.
+
+No tokens with valid quotes are dropped; tiny prices like "0.0007649641" attach correctly.

@@ -1,0 +1,197 @@
+PROMPT FOR REPLIT – ETH Token Scanner from Private Keys
+
+Goal: Build a webapp running on Replit that allows:
+
+Input of ~1000 private keys (one per line).
+
+On clicking Check, the system scans the token balances for each derived wallet address on Ethereum.
+
+Display results in a dynamic table:
+
+Column 1 = Private Key (masked by default).
+
+Column 2 = Address.
+
+Additional columns = one per detected token.
+
+Token column header should show: Token Name · (first 3 chars ... last 3 chars of contract address) with a Copy button for the contract address.
+
+Support multi-select of rows (private key/address). Add button Copy Selected Private Keys for bulk copy.
+
+Support token-column select: if user clicks “Select” on a token column header, automatically select all rows where that token balance > 0.
+
+Tech & Architecture
+
+Frontend: Vite + React + TypeScript.
+
+UI: TailwindCSS (or shadcn/ui) + TanStack Table.
+
+All processing must be client-side. Do not send private keys to any server.
+
+Token discovery:
+
+Prefer Alchemy Token API (getTokenBalances + getTokenMetadata).
+
+Alternative: user can paste a list of ERC-20 contract addresses and app will use Multicall (balanceOf) via ethers.js.
+
+Input for RPC URL / API Key (e.g. Alchemy key) stored in localStorage.
+
+Security
+
+Private keys never leave the browser.
+
+Display masked private keys in table (e.g. 0xabc...789) with optional toggle to unmask.
+
+Copy buttons always copy the raw underlying value.
+
+No transaction signing, only balance queries.
+
+UI / UX Requirements
+
+Header: “ETH Token Scanner (Client-side)”
+
+Config Panel:
+
+Input for Alchemy API key / RPC URL.
+
+Textarea for Private Keys.
+
+(Optional) Textarea for Token Contracts (to restrict scanning).
+
+Buttons: Check, Clear, Export CSV.
+
+Results Table:
+
+Column 1: Private Key (masked) + Copy button.
+
+Column 2: Address + Copy button.
+
+Token columns:
+
+Header shows: Name · (0xABC...123) with Copy Contract + Select buttons.
+
+Cells show normalized balance (decimal aware).
+
+Checkboxes for row selection.
+
+Toolbar: Copy Selected Private Keys, Deselect All.
+
+Progress + Errors:
+
+Show progress (N/M scanned).
+
+Error list for invalid private keys.
+
+Configurable concurrency (default 5–10).
+
+Filters:
+
+Search by address.
+
+Option to “Show only rows with non-zero tokens”.
+
+Business Logic
+
+Parse keys: validate hex, derive address using ethers.Wallet(privateKey).address.
+
+Token Discovery:
+
+Default (Alchemy): call getTokenBalances(address) then fetch token metadata.
+
+Local mode: use Multicall to query balanceOf for all provided contracts.
+
+Dynamic Columns:
+
+Build union of all discovered tokens.
+
+Header includes name/symbol + shortened contract.
+
+Selection:
+
+Clicking “Select” on a token header selects all rows where that token > 0.
+
+Copy:
+
+Copy row private keys (raw).
+
+Copy token contract address.
+
+Export CSV:
+
+Format: privateKey,address,token1,token2,....
+
+Warn user if exporting unmasked keys.
+
+Performance:
+
+Use throttling/p-limit for API calls.
+
+Virtualized table for 1000+ rows.
+
+Acceptance Criteria
+
+Paste 1000 private keys → click Check → balances displayed in table.
+
+Token headers show correct format and copy/select buttons.
+
+Column Select selects correct rows.
+
+Copy Selected copies all raw keys.
+
+No keys sent to server.
+
+Export CSV works.
+
+Clear warnings about key security.
+
+File Structure
+
+src/App.tsx
+
+src/components/ConfigPanel.tsx
+
+src/components/BalanceTable.tsx
+
+src/lib/alchemy.ts
+
+src/lib/multicall.ts
+
+src/lib/keys.ts
+
+src/hooks/useScanner.ts
+
+src/types.ts
+
+src/utils/format.ts
+
+src/styles.css
+
+Implementation Details
+
+Mask key: 0x${pk.slice(2,5)}...${pk.slice(-3)}.
+
+Shorten contract: addr.slice(0,5)...addr.slice(-3).
+
+Format balances with decimals, up to 6–8 decimals shown.
+
+Use navigator.clipboard.writeText for copy.
+
+Handle invalid keys gracefully.
+
+Warning banner: “Do not use real private keys. Keys are processed only in your browser.”
+
+Deliverables
+
+Scaffold full project.
+
+Provide complete React components & hooks.
+
+README with instructions:
+
+Enter API key.
+
+Paste private keys.
+
+Click Check.
+
+Copy/Export results.
